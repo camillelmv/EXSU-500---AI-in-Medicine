@@ -1,0 +1,8 @@
+skin-cancr.venv/
+__pycache__/
+*.py[cod]
+
+# Raw survey files and participant-level prepared/prediction data
+NHANES dataset/
+processed/nhanes_2009_2016_prepared.csv
+processed/model_results/test_predictions.csv

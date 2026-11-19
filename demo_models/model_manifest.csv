@@ -1,0 +1,5 @@
+outcome,model,rows_fit_after_evaluation,file
+sunburn_binary,LogisticRegression,15621,sunburn_binary.joblib
+skin_cancer,LogisticRegression,15643,skin_cancer.joblib
+sunburn_count,NegativeBinomialRegressor,15617,sunburn_count.joblib
+skin_reaction_ordinal,OrderedLogitRegressor,15464,skin_reaction_ordinal.joblib
