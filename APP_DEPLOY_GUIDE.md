@@ -13,7 +13,9 @@ The app is ready to be reviewed locally. It is not published yet.
    lists these exclusions.
 4. Keep the four `demo_models/*.joblib` model files, `app.py`,
    `train_models.py`, `requirements.txt`, and aggregate evaluation files
-   available to the app.
+   available to the app. After regenerating the model results, also include
+   `processed/model_results/model_coefficients.csv` so the evaluation table can
+   show regression Betas and p-values.
 5. Do not enter or invite others to enter real patient data. The demo is not
    validated or intended for clinical decisions.
 

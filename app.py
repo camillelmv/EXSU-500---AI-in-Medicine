@@ -15,6 +15,7 @@ PROJECT_DIR = Path(__file__).resolve().parent
 MODEL_DIR = PROJECT_DIR / "demo_models"
 METRICS_PATH = PROJECT_DIR / "processed" / "model_results" / "model_metrics.csv"
 BASELINE_PATH = PROJECT_DIR / "processed" / "model_results" / "baseline_comparison.csv"
+COEFFICIENTS_PATH = PROJECT_DIR / "processed" / "model_results" / "model_coefficients.csv"
 
 FREQUENCY_OPTIONS = {
     "Always": 1,
@@ -105,11 +106,30 @@ def show_evaluation_context():
         )
         if METRICS_PATH.exists():
             metrics = pd.read_csv(METRICS_PATH)
+            if COEFFICIENTS_PATH.exists():
+                coefficients = pd.read_csv(COEFFICIENTS_PATH)
+                coefficients = coefficients.rename(
+                    columns={"beta": "Beta", "p_value": "P-value"}
+                )
+                metrics = metrics.merge(
+                    coefficients[["outcome", "model", "Beta", "P-value"]],
+                    on=["outcome", "model"],
+                    how="left",
+                )
+            else:
+                metrics["Beta"] = pd.NA
+                metrics["P-value"] = pd.NA
+                st.warning(
+                    "Regression coefficients are not available yet. Run "
+                    "`train_models.py` with the prepared dataset and deploy "
+                    "`processed/model_results/model_coefficients.csv` with the app."
+                )
             keep = [
                 "outcome", "model", "n_test", "test_roc_auc",
                 "test_average_precision", "test_brier_score", "test_mae",
                 "test_rmse", "test_quadratic_weighted_kappa",
                 "test_sensitivity_at_0_5",
+                "Beta", "P-value",
             ]
             st.dataframe(metrics[[c for c in keep if c in metrics.columns]], hide_index=True)
         if BASELINE_PATH.exists():

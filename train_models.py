@@ -10,7 +10,7 @@ import warnings
 try:
     import numpy as np
     import pandas as pd
-    from statsmodels.discrete.discrete_model import NegativeBinomial
+    from statsmodels.discrete.discrete_model import Logit, NegativeBinomial
     from statsmodels.miscmodels.ordinal_model import OrderedModel
     from statsmodels.tools.tools import add_constant
     from sklearn.base import BaseEstimator, RegressorMixin
@@ -142,6 +142,41 @@ def quadratic_weighted_kappa(y_true, y_pred):
     return cohen_kappa_score(y_true, rounded, weights="quadratic")
 
 
+def format_coefficients(feature_names, params, pvalues):
+    rows = []
+    for name, beta, p_value in zip(feature_names, params, pvalues):
+        rows.append((str(name), float(beta), float(p_value)))
+    return (
+        "; ".join(f"{name}: {beta:.4f}" for name, beta, _ in rows),
+        "; ".join(f"{name}: {p_value:.4g}" for name, _, p_value in rows),
+    )
+
+
+def logistic_coefficient_row(outcome, model_name, pipeline, X_train, y_train):
+    """Refit on the transformed training fold to obtain logistic coefficient p-values."""
+    if model_name != "logistic_regression":
+        return None
+
+    try:
+        prepared = pipeline.named_steps["prepare"].transform(X_train)
+        feature_names = pipeline.named_steps["prepare"].get_feature_names_out(MODEL_INPUTS)
+        design = add_constant(prepared, has_constant="add")
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            result = Logit(np.asarray(y_train, dtype=int), design).fit(disp=False)
+        names = ["Intercept"] + [str(name) for name in feature_names]
+        beta, p_value = format_coefficients(names, result.params, result.pvalues)
+    except Exception as error:
+        print(f"Could not calculate logistic coefficients for {outcome}: {error}")
+        return None
+    return {
+        "outcome": outcome,
+        "model": model_name,
+        "beta": beta,
+        "p_value": p_value,
+    }
+
+
 def run_cv(model, X_train, y_train, outcome, seed_strata=None):
     splitter = StratifiedKFold(n_splits=N_FOLDS, shuffle=True, random_state=SEED)
     strata = y_train if seed_strata is None else seed_strata
@@ -187,7 +222,7 @@ def run_cv(model, X_train, y_train, outcome, seed_strata=None):
     return result
 
 
-def evaluate_binary(outcome, model_name, model, data, metric_rows, prediction_rows):
+def evaluate_binary(outcome, model_name, model, data, metric_rows, prediction_rows, coefficient_rows):
     task = data.dropna(subset=[outcome]).copy()
     X = task[MODEL_INPUTS]
     y = task[outcome].astype(int)
@@ -197,6 +232,11 @@ def evaluate_binary(outcome, model_name, model, data, metric_rows, prediction_ro
     pipeline = make_pipeline(model)
     cv = run_cv(pipeline, X_train, y_train, outcome)
     pipeline.fit(X_train, y_train)
+    coefficient_row = logistic_coefficient_row(
+        outcome, model_name, pipeline, X_train, y_train
+    )
+    if coefficient_row is not None:
+        coefficient_rows.append(coefficient_row)
     probability = pipeline.predict_proba(X_test)[:, 1]
     predicted = (probability >= 0.5).astype(int)
     tn, fp, fn, tp = confusion_matrix(y_test, predicted, labels=[0, 1]).ravel()
@@ -234,7 +274,10 @@ def evaluate_binary(outcome, model_name, model, data, metric_rows, prediction_ro
     )
 
 
-def evaluate_regression(outcome, model_name, model, data, metric_rows, prediction_rows, strata=None):
+def evaluate_regression(
+    outcome, model_name, model, data, metric_rows, prediction_rows,
+    coefficient_rows, strata=None,
+):
     task = data.dropna(subset=[outcome]).copy()
     X = task[MODEL_INPUTS]
     y = task[outcome].astype(float)
@@ -247,6 +290,34 @@ def evaluate_regression(outcome, model_name, model, data, metric_rows, predictio
         train_strata = train_rows["sunburn_binary"].astype(int)
     cv = run_cv(pipeline, X_train, y_train, outcome, seed_strata=train_strata)
     pipeline.fit(X_train, y_train)
+    if model_name in ["negative_binomial_nb2", "ordinal_logistic"]:
+        prepared = pipeline.named_steps["prepare"].transform(X_train)
+        feature_names = pipeline.named_steps["prepare"].get_feature_names_out(MODEL_INPUTS)
+        model_result = pipeline.named_steps["model"].result_
+
+        if model_name == "negative_binomial_nb2":
+            names = ["Intercept"] + [str(name) for name in feature_names]
+            count = len(names)
+            beta, p_value = format_coefficients(
+                names,
+                np.asarray(model_result.params[:count]),
+                np.asarray(model_result.pvalues[:count]),
+            )
+        else:
+            names = [str(name) for name in feature_names]
+            count = len(names)
+            beta, p_value = format_coefficients(
+                names,
+                np.asarray(model_result.params[:count]),
+                np.asarray(model_result.pvalues[:count]),
+            )
+
+        coefficient_rows.append({
+            "outcome": outcome,
+            "model": model_name,
+            "beta": beta,
+            "p_value": p_value,
+        })
     predicted = np.clip(pipeline.predict(X_test), 0, None)
 
     metrics = {
@@ -295,6 +366,7 @@ def main():
     data = pd.read_csv(INPUT_CSV)
     metric_rows = []
     prediction_rows = []
+    coefficient_rows = []
 
     print("Training on prepared pooled NHANES data...")
     print("Preprocessing is fitted separately inside each training fold.")
@@ -312,7 +384,10 @@ def main():
     ]
     for outcome in ["sunburn_binary", "skin_cancer"]:
         for model_name, model in binary_models:
-            evaluate_binary(outcome, model_name, model, data, metric_rows, prediction_rows)
+            evaluate_binary(
+                outcome, model_name, model, data,
+                metric_rows, prediction_rows, coefficient_rows,
+            )
             print(f"Finished {outcome} / {model_name}")
 
     count_models = [
@@ -330,7 +405,7 @@ def main():
     for model_name, model in count_models:
         evaluate_regression(
             "sunburn_count", model_name, model, data, metric_rows, prediction_rows,
-            strata=count_strata,
+            coefficient_rows, strata=count_strata,
         )
         print(f"Finished sunburn_count / {model_name}")
 
@@ -347,16 +422,22 @@ def main():
     for model_name, model in ordinal_models:
         evaluate_regression(
             "skin_reaction_ordinal", model_name, model, data, metric_rows, prediction_rows,
-            strata=ordinal_task["skin_reaction_ordinal"].astype(int),
+            coefficient_rows, strata=ordinal_task["skin_reaction_ordinal"].astype(int),
         )
         print(f"Finished skin_reaction_ordinal / {model_name}")
 
     metrics = pd.DataFrame(metric_rows)
     predictions = pd.concat(prediction_rows, ignore_index=True)
+    coefficients = pd.DataFrame(
+        coefficient_rows,
+        columns=["outcome", "model", "beta", "p_value"],
+    )
     metrics_path = OUTPUT_DIR / "model_metrics.csv"
     predictions_path = OUTPUT_DIR / "test_predictions.csv"
+    coefficients_path = OUTPUT_DIR / "model_coefficients.csv"
     metrics.to_csv(metrics_path, index=False)
     predictions.to_csv(predictions_path, index=False)
+    coefficients.to_csv(coefficients_path, index=False)
 
     print("\nTest-set metrics:")
     show_columns = [
@@ -368,6 +449,7 @@ def main():
     print(metrics[show_columns].to_string(index=False))
     print(f"\nSaved metrics to: {metrics_path}")
     print(f"Saved test predictions to: {predictions_path}")
+    print(f"Saved regression coefficients and p-values to: {coefficients_path}")
     print("\nCautions: results are unweighted NHANES sample estimates, not national estimates.")
     print("DEQ038Q values of 20 are top-coded as 20 or more and are treated as 20 here.")
     print("These exploratory models are not for clinical use.")
