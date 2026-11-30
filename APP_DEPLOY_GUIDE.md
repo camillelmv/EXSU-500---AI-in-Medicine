@@ -8,11 +8,11 @@ The app is ready to be reviewed locally. It is not published yet.
 2. Confirm the right GitHub repository, branch, and collaborators. This local
    project folder is not currently connected to a GitHub repository.
 3. Make sure the repository excludes `skin-cancr.venv/`, `NHANES dataset/`,
-   `processed/nhanes_2009_2016_prepared.csv`, and
+   `processed/nhanes_2009_2016_with_age.csv`, and
    `processed/model_results/test_predictions.csv`. The root `.gitignore`
    lists these exclusions.
 4. Keep the four `demo_models/*.joblib` model files, `app.py`,
-   `train_models.py`, `requirements.txt`, and aggregate evaluation files
+   `demo_models/model_manifest.csv`, `train_models.py`, `requirements.txt`, and aggregate evaluation files
    available to the app. After regenerating the model results, also include
    `processed/model_results/model_coefficients.csv` so the evaluation table can
    show regression Betas and p-values.
@@ -25,7 +25,7 @@ The app is ready to be reviewed locally. It is not published yet.
    account that can access the repository.
 2. Choose **Create app**, then select the repository and branch.
 3. Set the app file path to `app.py`.
-4. In **Advanced settings**, choose Python **3.15**, matching the Python
+4. In **Advanced settings**, choose Python **3.12**, matching the Python
    environment used to create the saved model files.
 5. Choose an available subdomain, review the public app settings, and deploy.
 

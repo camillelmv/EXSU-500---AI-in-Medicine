@@ -1,5 +1,5 @@
-outcome,model,rows_fit_after_evaluation,file
-sunburn_binary,LogisticRegression,15621,sunburn_binary.joblib
-skin_cancer,LogisticRegression,15643,skin_cancer.joblib
-sunburn_count,NegativeBinomialRegressor,15617,sunburn_count.joblib
-skin_reaction_ordinal,OrderedLogitRegressor,15464,skin_reaction_ordinal.joblib
+outcome,model,rows_fit,cutoff,cutoff_rule,file
+sunburn_binary,RandomForestClassifier,12496,0.3414090412312189,validation_max_balanced_accuracy,sunburn_binary.joblib
+skin_cancer,RandomForestClassifier,12514,0.02272570386608744,validation_specificity_at_least_90_percent,skin_cancer.joblib
+sunburn_count,NegativeBinomialRegressor,15617,,,sunburn_count.joblib
+skin_reaction_ordinal,OrderedLogitRegressor,15464,,,skin_reaction_ordinal.joblib

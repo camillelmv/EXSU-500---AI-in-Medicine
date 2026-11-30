@@ -21,13 +21,12 @@ from sklearn.metrics import (
 )
 from sklearn.model_selection import train_test_split
 
+from train_models import INPUT_CSV, SEED, TEST_SIZE
+
 
 PROJECT_DIR = Path(__file__).resolve().parent
-PREPARED_CSV = PROJECT_DIR / "processed" / "nhanes_2009_2016_prepared.csv"
 MODEL_METRICS_CSV = PROJECT_DIR / "processed" / "model_results" / "model_metrics.csv"
 OUTPUT_CSV = PROJECT_DIR / "processed" / "model_results" / "baseline_comparison.csv"
-SEED = 42
-TEST_SIZE = 0.20
 
 
 def make_binary_baseline(outcome, data):
@@ -108,12 +107,12 @@ def make_numeric_baselines(outcome, data, stratify=None, ordinal=False):
 
 
 def main():
-    if not PREPARED_CSV.exists():
-        raise SystemExit("Prepared data is missing. Run prepare_data.py first.")
+    if not INPUT_CSV.exists():
+        raise SystemExit("Age-enriched data is missing. See the data setup in README.md.")
     if not MODEL_METRICS_CSV.exists():
         raise SystemExit("Model results are missing. Run train_models.py first.")
 
-    data = pd.read_csv(PREPARED_CSV)
+    data = pd.read_csv(INPUT_CSV)
     baseline_rows = []
     for outcome in ["sunburn_binary", "skin_cancer"]:
         baseline_rows.append(make_binary_baseline(outcome, data))
@@ -158,6 +157,9 @@ def main():
             "test_roc_auc",
             "test_average_precision",
             "test_brier_score",
+            "cutoff",
+            "test_balanced_accuracy_at_0_5",
+            "test_balanced_accuracy_at_cutoff",
             "test_mae",
             "test_rmse",
             "test_quadratic_weighted_kappa",
