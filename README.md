@@ -65,6 +65,23 @@ accuracy averages sensitivity and specificity. The full results also report
 ranking, probability error, and count or ordinal metrics where applicable.
 Results are unweighted and come from a fixed split of the pooled survey data.
 
+## Calibration figure
+
+After `train_models.py` creates the ignored participant-level
+`processed/model_results/test_predictions.csv`, run:
+
+```sh
+python make_calibration_plot.py
+```
+
+The script writes `processed/model_results/calibration_curves.svg` and the
+aggregate `calibration_curve_bins.csv`. The figure compares logistic regression
+with the tuned random forest for the two binary outcomes, using five
+equal-frequency bins and 95% Wilson intervals for the observed positive rates.
+The skin-cancer panel is zoomed to 0–15% and shows wide uncertainty because the
+held-out test set contains few positive reports. The script does not save or
+copy participant-level predictions.
+
 Raw data, prepared data, and respondent-level test predictions are excluded
 from version control. The saved regression models retain the parameters
 needed for prediction, and the demo can run without the original data.
