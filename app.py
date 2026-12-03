@@ -18,6 +18,24 @@ METRICS_PATH = PROJECT_DIR / "processed" / "model_results" / "model_metrics.csv"
 BASELINE_PATH = PROJECT_DIR / "processed" / "model_results" / "baseline_comparison.csv"
 COEFFICIENTS_PATH = PROJECT_DIR / "processed" / "model_results" / "model_coefficients.csv"
 
+OUTCOME_LABELS = {
+    "sunburn_binary": "Any sunburn",
+    "skin_cancer": "Self-reported skin-cancer history",
+    "sunburn_count": "Annual sunburn count",
+    "skin_reaction_ordinal": "Ordinal skin-reaction category",
+}
+REGRESSION_MODEL_LABELS = {
+    "logistic_regression": "Logistic regression",
+    "negative_binomial_nb2": "Negative Binomial regression (NB2)",
+    "ordinal_logistic": "Ordinal logistic regression",
+}
+FREQUENCY_LABELS = {
+    2: "Most of the time",
+    3: "Sometimes",
+    4: "Rarely",
+    5: "Never",
+}
+
 FREQUENCY_OPTIONS = {
     "Always": 1,
     "Most of the time": 2,
@@ -107,6 +125,83 @@ def show_cutoff_status(score, cutoff):
     st.caption(f"{status} · Cutoff {cutoff:.2%}")
 
 
+def display_coefficient_term(term):
+    """Translate transformed model column names into readable labels."""
+    if term == "Intercept":
+        return "Intercept"
+
+    numeric_labels = {
+        "numeric__DED120": "Work/school outdoor time (minutes/day; log1p, standardized)",
+        "numeric__DED125": "Other-days outdoor time (minutes/day; log1p, standardized)",
+        "numeric__RIDAGEYR": "Age (years; log1p, standardized)",
+    }
+    if term in numeric_labels:
+        return numeric_labels[term]
+
+    category_prefixes = {
+        "responses__DEQ034A_": "Stay in the shade",
+        "responses__DEQ034C_": "Wear a long-sleeved shirt",
+        "responses__DEQ034D_": "Use sunscreen",
+    }
+    for prefix, question in category_prefixes.items():
+        if term.startswith(prefix):
+            try:
+                answer_code = int(float(term.removeprefix(prefix)))
+            except ValueError:
+                break
+            answer = FREQUENCY_LABELS.get(answer_code, f"Response {answer_code}")
+            return f"{question}: {answer} (vs Always)"
+
+    status_labels = {
+        "remainder__DED120_not_applicable": "Work/school outdoor time: not applicable",
+        "remainder__DED125_not_applicable": "Other-days outdoor time: not applicable",
+        "remainder__DEQ034A_no_sun": "Does not go out in the sun",
+    }
+    return status_labels.get(term, term)
+
+
+def parse_serialized_estimates(serialized):
+    """Parse the compact term/value strings written by train_models.py."""
+    estimates = {}
+    if pd.isna(serialized):
+        return estimates
+    for item in str(serialized).split(";"):
+        if ":" not in item:
+            continue
+        term, value = item.rsplit(":", 1)
+        try:
+            estimates[term.strip()] = float(value.strip())
+        except ValueError:
+            continue
+    return estimates
+
+
+def load_regression_coefficient_table():
+    """Return one readable row per coefficient and its model-based p-value."""
+    if not COEFFICIENTS_PATH.is_file():
+        return pd.DataFrame()
+
+    coefficients = pd.read_csv(COEFFICIENTS_PATH)
+    rows = []
+    for _, model_row in coefficients.iterrows():
+        if model_row["model"] not in REGRESSION_MODEL_LABELS:
+            continue
+        betas = parse_serialized_estimates(model_row["beta"])
+        p_values = parse_serialized_estimates(model_row["p_value"])
+        for term, beta in betas.items():
+            p_value = p_values.get(term, np.nan)
+            rows.append(
+                {
+                    "Outcome": OUTCOME_LABELS.get(model_row["outcome"], model_row["outcome"]),
+                    "Regression model": REGRESSION_MODEL_LABELS[model_row["model"]],
+                    "Term": display_coefficient_term(term),
+                    "Beta": f"{beta:.4f}",
+                    "P-value": f"{p_value:.4g}" if np.isfinite(p_value) else "—",
+                }
+            )
+    return pd.DataFrame(rows)
+
+
 def show_evaluation_context():
     with st.expander("How these models performed in the project", expanded=False):
         st.write(
@@ -115,24 +210,6 @@ def show_evaluation_context():
         )
         if METRICS_PATH.exists():
             metrics = pd.read_csv(METRICS_PATH)
-            if COEFFICIENTS_PATH.exists():
-                coefficients = pd.read_csv(COEFFICIENTS_PATH)
-                coefficients = coefficients.rename(
-                    columns={"beta": "Beta", "p_value": "P-value"}
-                )
-                metrics = metrics.merge(
-                    coefficients[["outcome", "model", "Beta", "P-value"]],
-                    on=["outcome", "model"],
-                    how="left",
-                )
-            else:
-                metrics["Beta"] = pd.NA
-                metrics["P-value"] = pd.NA
-                st.warning(
-                    "Regression coefficients are not available yet. Run "
-                    "`train_models.py` with the prepared dataset and deploy "
-                    "`processed/model_results/model_coefficients.csv` with the app."
-                )
             keep = [
                 "outcome", "model", "n_test", "test_roc_auc",
                 "test_average_precision", "test_auprc", "test_brier_score", "test_mae",
@@ -140,9 +217,47 @@ def show_evaluation_context():
                 "cutoff", "test_balanced_accuracy_at_0_5", "test_balanced_accuracy_at_cutoff",
                 "test_sensitivity_at_cutoff", "test_specificity_at_cutoff",
                 "test_tp_at_cutoff", "test_fp_at_cutoff",
-                "Beta", "P-value",
             ]
             st.dataframe(metrics[[c for c in keep if c in metrics.columns]], hide_index=True)
+        st.subheader("Regression coefficients and p-values")
+        coefficient_table = load_regression_coefficient_table()
+        if coefficient_table.empty:
+            st.warning(
+                "Regression coefficients are not available. Include "
+                "`processed/model_results/model_coefficients.csv` with the app."
+            )
+        else:
+            model_choices = (
+                coefficient_table[["Outcome", "Regression model"]]
+                .drop_duplicates()
+                .reset_index(drop=True)
+            )
+            selected_choice = st.selectbox(
+                "Choose an outcome and regression model",
+                options=model_choices.index.tolist(),
+                format_func=lambda index: (
+                    f"{model_choices.loc[index, 'Outcome']} · "
+                    f"{model_choices.loc[index, 'Regression model']}"
+                ),
+            )
+            selected_outcome = model_choices.loc[selected_choice, "Outcome"]
+            selected_model = model_choices.loc[selected_choice, "Regression model"]
+            displayed_coefficients = coefficient_table[
+                (coefficient_table["Outcome"] == selected_outcome)
+                & (coefficient_table["Regression model"] == selected_model)
+            ]
+            st.caption(
+                "These are model-wide coefficients estimated from training data, not "
+                "individual prediction explanations. Beta values are on the model scale; "
+                "numeric inputs are log1p-transformed and standardized. Frequency answers "
+                "are compared with Always. Forest models do not have a single Beta or "
+                "p-value per input."
+            )
+            st.dataframe(displayed_coefficients, hide_index=True, use_container_width=True)
+            st.caption(
+                "P-values are model-based, unadjusted for multiple comparisons, and not "
+                "survey-weighted. They should not be treated as clinical evidence."
+            )
         if BASELINE_PATH.exists():
             baselines = pd.read_csv(BASELINE_PATH)
             rows = baselines[baselines["model"].str.contains("baseline", na=False)]
