@@ -65,6 +65,15 @@ accuracy averages sensitivity and specificity. The full results also report
 ranking, probability error, and count or ordinal metrics where applicable.
 Results are unweighted and come from a fixed split of the pooled survey data.
 
+The regression coefficient output includes model-based 95% Wald confidence
+intervals for logistic, negative binomial, and ordinal logistic coefficients.
+The intervals are on the beta scale. For binary logistic regression, exponentiate
+the beta and both interval endpoints to express them as odds ratios. When
+comparing with JASP, use the same analysis rows, predictor transformations,
+category reference levels, model/link, and confidence-interval method. Estimates
+can differ if any of these settings differ. These intervals are not
+survey-weighted and are not prediction intervals.
+
 ## Calibration figure
 
 After `train_models.py` creates the ignored participant-level

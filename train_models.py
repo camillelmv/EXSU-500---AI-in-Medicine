@@ -151,13 +151,19 @@ def quadratic_weighted_kappa(y_true, y_pred):
     return cohen_kappa_score(y_true, rounded, weights="quadratic")
 
 
-def format_coefficients(feature_names, params, pvalues):
+def format_coefficients(feature_names, params, pvalues, confidence_intervals):
     rows = []
-    for name, beta, p_value in zip(feature_names, params, pvalues):
-        rows.append((str(name), float(beta), float(p_value)))
+    for name, beta, p_value, interval in zip(
+        feature_names, params, pvalues, confidence_intervals
+    ):
+        rows.append(
+            (str(name), float(beta), float(p_value), float(interval[0]), float(interval[1]))
+        )
     return (
-        "; ".join(f"{name}: {beta:.4f}" for name, beta, _ in rows),
-        "; ".join(f"{name}: {p_value:.4g}" for name, _, p_value in rows),
+        "; ".join(f"{name}: {beta:.4f}" for name, beta, _, _, _ in rows),
+        "; ".join(f"{name}: {p_value:.4g}" for name, _, p_value, _, _ in rows),
+        "; ".join(f"{name}: {low:.4f}" for name, _, _, low, _ in rows),
+        "; ".join(f"{name}: {high:.4f}" for name, _, _, _, high in rows),
     )
 
 
@@ -174,7 +180,12 @@ def logistic_coefficient_row(outcome, model_name, pipeline, X_train, y_train):
             warnings.simplefilter("ignore")
             result = Logit(np.asarray(y_train, dtype=int), design).fit(disp=False)
         names = ["Intercept"] + [str(name) for name in feature_names]
-        beta, p_value = format_coefficients(names, result.params, result.pvalues)
+        beta, p_value, ci95_low, ci95_high = format_coefficients(
+            names,
+            result.params,
+            result.pvalues,
+            result.conf_int(alpha=0.05),
+        )
     except Exception as error:
         print(f"Could not calculate logistic coefficients for {outcome}: {error}")
         return None
@@ -183,6 +194,8 @@ def logistic_coefficient_row(outcome, model_name, pipeline, X_train, y_train):
         "model": model_name,
         "beta": beta,
         "p_value": p_value,
+        "ci95_low": ci95_low,
+        "ci95_high": ci95_high,
     }
 
 
@@ -356,18 +369,20 @@ def evaluate_regression(
         if model_name == "negative_binomial_nb2":
             names = ["Intercept"] + [str(name) for name in feature_names]
             count = len(names)
-            beta, p_value = format_coefficients(
+            beta, p_value, ci95_low, ci95_high = format_coefficients(
                 names,
                 np.asarray(model_result.params[:count]),
                 np.asarray(model_result.pvalues[:count]),
+                np.asarray(model_result.conf_int(alpha=0.05)[:count]),
             )
         else:
             names = [str(name) for name in feature_names]
             count = len(names)
-            beta, p_value = format_coefficients(
+            beta, p_value, ci95_low, ci95_high = format_coefficients(
                 names,
                 np.asarray(model_result.params[:count]),
                 np.asarray(model_result.pvalues[:count]),
+                np.asarray(model_result.conf_int(alpha=0.05)[:count]),
             )
 
         coefficient_rows.append({
@@ -375,6 +390,8 @@ def evaluate_regression(
             "model": model_name,
             "beta": beta,
             "p_value": p_value,
+            "ci95_low": ci95_low,
+            "ci95_high": ci95_high,
         })
     predicted = np.clip(pipeline.predict(X_test), 0, None)
 
@@ -483,7 +500,7 @@ def main():
     predictions = pd.concat(prediction_rows, ignore_index=True)
     coefficients = pd.DataFrame(
         coefficient_rows,
-        columns=["outcome", "model", "beta", "p_value"],
+        columns=["outcome", "model", "beta", "p_value", "ci95_low", "ci95_high"],
     )
     metrics_path = OUTPUT_DIR / "model_metrics.csv"
     predictions_path = OUTPUT_DIR / "test_predictions.csv"

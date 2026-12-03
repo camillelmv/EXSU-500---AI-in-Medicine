@@ -188,14 +188,24 @@ def load_regression_coefficient_table():
             continue
         betas = parse_serialized_estimates(model_row["beta"])
         p_values = parse_serialized_estimates(model_row["p_value"])
+        ci95_lows = parse_serialized_estimates(model_row.get("ci95_low", np.nan))
+        ci95_highs = parse_serialized_estimates(model_row.get("ci95_high", np.nan))
         for term, beta in betas.items():
             p_value = p_values.get(term, np.nan)
+            ci95_low = ci95_lows.get(term, np.nan)
+            ci95_high = ci95_highs.get(term, np.nan)
+            ci95 = (
+                f"[{ci95_low:.4f}, {ci95_high:.4f}]"
+                if np.isfinite(ci95_low) and np.isfinite(ci95_high)
+                else "—"
+            )
             rows.append(
                 {
                     "Outcome": OUTCOME_LABELS.get(model_row["outcome"], model_row["outcome"]),
                     "Regression model": REGRESSION_MODEL_LABELS[model_row["model"]],
                     "Term": display_coefficient_term(term),
                     "Beta": f"{beta:.4f}",
+                    "95% CI for beta": ci95,
                     "P-value": f"{p_value:.4g}" if np.isfinite(p_value) else "—",
                 }
             )
@@ -219,7 +229,7 @@ def show_evaluation_context():
                 "test_tp_at_cutoff", "test_fp_at_cutoff",
             ]
             st.dataframe(metrics[[c for c in keep if c in metrics.columns]], hide_index=True)
-        st.subheader("Regression coefficients and p-values")
+        st.subheader("Regression coefficients, 95% CIs, and p-values")
         coefficient_table = load_regression_coefficient_table()
         if coefficient_table.empty:
             st.warning(
@@ -255,8 +265,11 @@ def show_evaluation_context():
             )
             st.dataframe(displayed_coefficients, hide_index=True, use_container_width=True)
             st.caption(
-                "P-values are model-based, unadjusted for multiple comparisons, and not "
-                "survey-weighted. They should not be treated as clinical evidence."
+                "Intervals are model-based 95% Wald confidence intervals on the beta scale. "
+                "For binary logistic regression, beta is log odds; exponentiating beta and "
+                "its interval gives an odds ratio and its interval. These intervals and "
+                "p-values are unadjusted for multiple comparisons and not survey-weighted. "
+                "They should not be treated as clinical evidence."
             )
         if BASELINE_PATH.exists():
             baselines = pd.read_csv(BASELINE_PATH)
