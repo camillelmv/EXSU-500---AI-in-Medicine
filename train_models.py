@@ -198,6 +198,11 @@ def logistic_coefficient_row(outcome, model_name, pipeline, X_train, y_train):
         "ci95_high": ci95_high,
     }
 
+def auprc_score(y_true, y_probability):
+    precision, recall, _ = precision_recall_curve(
+        y_true, y_probability
+    )
+    return float(auc(recall, precision))
 
 def run_cv(model, X_train, y_train, outcome, seed_strata=None):
     splitter = StratifiedKFold(n_splits=N_FOLDS, shuffle=True, random_state=SEED)
@@ -208,6 +213,7 @@ def run_cv(model, X_train, y_train, outcome, seed_strata=None):
         scoring = {
             "roc_auc": "roc_auc",
             "average_precision": "average_precision",
+		"auprc": make_scorer(auprc_score, response_method="predict_proba"),
             "neg_brier": "neg_brier_score",
         }
     elif outcome == "skin_reaction_ordinal":
@@ -513,7 +519,8 @@ def main():
     show_columns = [
         column for column in [
             "outcome", "model", "n_test", "test_roc_auc", "test_average_precision",
-            "test_auprc", "test_brier_score", "cutoff",
+            "cv_auprc_mean", "cv_auprc_std", 
+		"test_auprc", "test_brier_score", "cutoff",
             "test_balanced_accuracy_at_0_5", "test_balanced_accuracy_at_cutoff",
             "test_mae", "test_rmse", "test_quadratic_weighted_kappa",
         ] if column in metrics.columns
