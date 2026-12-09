@@ -327,6 +327,7 @@ def evaluate_binary(outcome, model_name, model, data, metric_rows, prediction_ro
         ).ravel()
         metrics.update({
             "cutoff": cutoff, "cutoff_rule": rule,
+			"test_accuracy_at_cutoff": accuracy_score(y_test, cutoff_predictions),
             "test_balanced_accuracy_at_cutoff": balanced_accuracy_score(y_test, cutoff_predictions),
             "test_sensitivity_at_cutoff": tp_cut / (tp_cut + fn_cut),
             "test_specificity_at_cutoff": tn_cut / (tn_cut + fp_cut),
