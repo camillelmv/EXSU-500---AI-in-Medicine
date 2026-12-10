@@ -13,9 +13,28 @@ from train_models import NegativeBinomialRegressor, OrderedLogitRegressor  # noq
 
 PROJECT_DIR = Path(__file__).resolve().parent
 MODEL_DIR = PROJECT_DIR / "demo_models"
+MODEL_MANIFEST_PATH = MODEL_DIR / "model_manifest.csv"
 METRICS_PATH = PROJECT_DIR / "processed" / "model_results" / "model_metrics.csv"
 BASELINE_PATH = PROJECT_DIR / "processed" / "model_results" / "baseline_comparison.csv"
 COEFFICIENTS_PATH = PROJECT_DIR / "processed" / "model_results" / "model_coefficients.csv"
+
+OUTCOME_LABELS = {
+    "sunburn_binary": "Any sunburn",
+    "skin_cancer": "Self-reported skin-cancer history",
+    "sunburn_count": "Annual sunburn count",
+    "skin_reaction_ordinal": "Ordinal skin-reaction category",
+}
+REGRESSION_MODEL_LABELS = {
+    "logistic_regression": "Logistic regression",
+    "negative_binomial_nb2": "Negative Binomial regression (NB2)",
+    "ordinal_logistic": "Ordinal logistic regression",
+}
+FREQUENCY_LABELS = {
+    2: "Most of the time",
+    3: "Sometimes",
+    4: "Rarely",
+    5: "Never",
+}
 
 FREQUENCY_OPTIONS = {
     "Always": 1,
@@ -45,7 +64,7 @@ OUTCOME_FILES = {
 
 
 st.set_page_config(
-    page_title="Skin Cancer Risk Prediction Model",
+    page_title="Sun Exposure and Skin Cancer History",
     page_icon="☀️",
     layout="centered",
 )
@@ -53,10 +72,13 @@ st.set_page_config(
 
 @st.cache_resource
 def load_models():
-    return {
+    models = {
         outcome: joblib.load(MODEL_DIR / filename)
         for outcome, filename in OUTCOME_FILES.items()
     }
+    manifest = pd.read_csv(MODEL_MANIFEST_PATH).set_index("outcome")
+    cutoffs = manifest["cutoff"].dropna().to_dict()
+    return models, cutoffs
 
 
 def outdoor_minutes_input(label, help_text, key):
@@ -98,6 +120,98 @@ def get_probability(pipeline, row, positive_class=1):
     return float(pipeline.predict_proba(row)[0, positive_index])
 
 
+def show_cutoff_status(score, cutoff):
+    status = "Flagged in this demo" if score >= cutoff else "Below the demo cutoff"
+    st.caption(f"{status} · Cutoff {cutoff:.2%}")
+
+
+def display_coefficient_term(term):
+    """Translate transformed model column names into readable labels."""
+    if term == "Intercept":
+        return "Intercept"
+
+    numeric_labels = {
+        "numeric__DED120": "Work/school outdoor time (minutes/day; log1p, standardized)",
+        "numeric__DED125": "Other-days outdoor time (minutes/day; log1p, standardized)",
+        "numeric__RIDAGEYR": "Age (years; log1p, standardized)",
+    }
+    if term in numeric_labels:
+        return numeric_labels[term]
+
+    category_prefixes = {
+        "responses__DEQ034A_": "Stay in the shade",
+        "responses__DEQ034C_": "Wear a long-sleeved shirt",
+        "responses__DEQ034D_": "Use sunscreen",
+    }
+    for prefix, question in category_prefixes.items():
+        if term.startswith(prefix):
+            try:
+                answer_code = int(float(term.removeprefix(prefix)))
+            except ValueError:
+                break
+            answer = FREQUENCY_LABELS.get(answer_code, f"Response {answer_code}")
+            return f"{question}: {answer} (vs Always)"
+
+    status_labels = {
+        "remainder__DED120_not_applicable": "Work/school outdoor time: not applicable",
+        "remainder__DED125_not_applicable": "Other-days outdoor time: not applicable",
+        "remainder__DEQ034A_no_sun": "Does not go out in the sun",
+    }
+    return status_labels.get(term, term)
+
+
+def parse_serialized_estimates(serialized):
+    """Parse the compact term/value strings written by train_models.py."""
+    estimates = {}
+    if pd.isna(serialized):
+        return estimates
+    for item in str(serialized).split(";"):
+        if ":" not in item:
+            continue
+        term, value = item.rsplit(":", 1)
+        try:
+            estimates[term.strip()] = float(value.strip())
+        except ValueError:
+            continue
+    return estimates
+
+
+def load_regression_coefficient_table():
+    """Return one readable row per coefficient and its model-based p-value."""
+    if not COEFFICIENTS_PATH.is_file():
+        return pd.DataFrame()
+
+    coefficients = pd.read_csv(COEFFICIENTS_PATH)
+    rows = []
+    for _, model_row in coefficients.iterrows():
+        if model_row["model"] not in REGRESSION_MODEL_LABELS:
+            continue
+        betas = parse_serialized_estimates(model_row["beta"])
+        p_values = parse_serialized_estimates(model_row["p_value"])
+        ci95_lows = parse_serialized_estimates(model_row.get("ci95_low", np.nan))
+        ci95_highs = parse_serialized_estimates(model_row.get("ci95_high", np.nan))
+        for term, beta in betas.items():
+            p_value = p_values.get(term, np.nan)
+            ci95_low = ci95_lows.get(term, np.nan)
+            ci95_high = ci95_highs.get(term, np.nan)
+            ci95 = (
+                f"[{ci95_low:.4f}, {ci95_high:.4f}]"
+                if np.isfinite(ci95_low) and np.isfinite(ci95_high)
+                else "—"
+            )
+            rows.append(
+                {
+                    "Outcome": OUTCOME_LABELS.get(model_row["outcome"], model_row["outcome"]),
+                    "Regression model": REGRESSION_MODEL_LABELS[model_row["model"]],
+                    "Term": display_coefficient_term(term),
+                    "Beta": f"{beta:.4f}",
+                    "95% CI for beta": ci95,
+                    "P-value": f"{p_value:.4g}" if np.isfinite(p_value) else "—",
+                }
+            )
+    return pd.DataFrame(rows)
+
+
 def show_evaluation_context():
     with st.expander("How these models performed in the project", expanded=False):
         st.write(
@@ -106,32 +220,57 @@ def show_evaluation_context():
         )
         if METRICS_PATH.exists():
             metrics = pd.read_csv(METRICS_PATH)
-            if COEFFICIENTS_PATH.exists():
-                coefficients = pd.read_csv(COEFFICIENTS_PATH)
-                coefficients = coefficients.rename(
-                    columns={"beta": "Beta", "p_value": "P-value"}
-                )
-                metrics = metrics.merge(
-                    coefficients[["outcome", "model", "Beta", "P-value"]],
-                    on=["outcome", "model"],
-                    how="left",
-                )
-            else:
-                metrics["Beta"] = pd.NA
-                metrics["P-value"] = pd.NA
-                st.warning(
-                    "Regression coefficients are not available yet. Run "
-                    "`train_models.py` with the prepared dataset and deploy "
-                    "`processed/model_results/model_coefficients.csv` with the app."
-                )
             keep = [
                 "outcome", "model", "n_test", "test_roc_auc",
-                "test_average_precision", "test_brier_score", "test_mae",
+                "test_average_precision", "test_auprc", "test_brier_score", "test_mae",
                 "test_rmse", "test_quadratic_weighted_kappa",
-                "test_sensitivity_at_0_5",
-                "Beta", "P-value",
+                "cutoff", "test_balanced_accuracy_at_0_5", "test_balanced_accuracy_at_cutoff",
+                "test_sensitivity_at_cutoff", "test_specificity_at_cutoff",
+                "test_tp_at_cutoff", "test_fp_at_cutoff",
             ]
             st.dataframe(metrics[[c for c in keep if c in metrics.columns]], hide_index=True)
+        st.subheader("Regression coefficients, 95% CIs, and p-values")
+        coefficient_table = load_regression_coefficient_table()
+        if coefficient_table.empty:
+            st.warning(
+                "Regression coefficients are not available. Include "
+                "`processed/model_results/model_coefficients.csv` with the app."
+            )
+        else:
+            model_choices = (
+                coefficient_table[["Outcome", "Regression model"]]
+                .drop_duplicates()
+                .reset_index(drop=True)
+            )
+            selected_choice = st.selectbox(
+                "Choose an outcome and regression model",
+                options=model_choices.index.tolist(),
+                format_func=lambda index: (
+                    f"{model_choices.loc[index, 'Outcome']} · "
+                    f"{model_choices.loc[index, 'Regression model']}"
+                ),
+            )
+            selected_outcome = model_choices.loc[selected_choice, "Outcome"]
+            selected_model = model_choices.loc[selected_choice, "Regression model"]
+            displayed_coefficients = coefficient_table[
+                (coefficient_table["Outcome"] == selected_outcome)
+                & (coefficient_table["Regression model"] == selected_model)
+            ]
+            st.caption(
+                "These are model-wide coefficients estimated from training data, not "
+                "individual prediction explanations. Beta values are on the model scale; "
+                "numeric inputs are log1p-transformed and standardized. Frequency answers "
+                "are compared with Always. Forest models do not have a single Beta or "
+                "p-value per input."
+            )
+            st.dataframe(displayed_coefficients, hide_index=True, use_container_width=True)
+            st.caption(
+                "Intervals are model-based 95% Wald confidence intervals on the beta scale. "
+                "For binary logistic regression, beta is log odds; exponentiating beta and "
+                "its interval gives an odds ratio and its interval. These intervals and "
+                "p-values are unadjusted for multiple comparisons and not survey-weighted. "
+                "They should not be treated as clinical evidence."
+            )
         if BASELINE_PATH.exists():
             baselines = pd.read_csv(BASELINE_PATH)
             rows = baselines[baselines["model"].str.contains("baseline", na=False)]
@@ -144,12 +283,12 @@ def show_evaluation_context():
                 ]
                 st.dataframe(rows[[c for c in show if c in rows.columns]], hide_index=True)
         st.info(
-            "The skin-cancer model identified 0 positive cases at the 0.5 cutoff in "
-            "the held-out test set. Do not use its score to screen or reassure a patient."
+            "The cutoffs are for the course demonstration. A flag describes model output for "
+            "a survey outcome. The skin-cancer score refers to reported past history."
         )
 
 
-st.title("Skin Cancer Risk Prediction Model")
+st.title("Sun Exposure and Skin Cancer History")
 st.write(
     "A small, educational demonstration of four machine-learning models trained "
     "using pooled NHANES 2009–2016 survey data."
@@ -164,7 +303,9 @@ st.info(
     "it has not been validated on clinical records or prospective patients."
 )
 
-if not all((MODEL_DIR / name).exists() for name in OUTCOME_FILES.values()):
+if not MODEL_MANIFEST_PATH.is_file() or not all(
+    (MODEL_DIR / name).is_file() for name in OUTCOME_FILES.values()
+):
     st.error(
         "The saved demonstration models are missing. In the project terminal, "
         "run `python .\\save_demo_models.py` first."
@@ -183,6 +324,7 @@ with st.expander("What the input questions mean", expanded=False):
     )
 
 with st.form("prediction_inputs"):
+    age = st.number_input("Age (years)", min_value=20, max_value=59, value=40, step=1)
     st.subheader("Time outdoors in the past 30 days (minutes/day)")
     col1, col2 = st.columns(2)
     with col1:
@@ -218,6 +360,7 @@ if submitted:
             {
                 "DED120": work_minutes,
                 "DED125": other_minutes,
+                "RIDAGEYR": age,
                 "DEQ034A": shade_value,
                 "DEQ034C": FREQUENCY_OPTIONS[shirt],
                 "DEQ034D": FREQUENCY_OPTIONS[sunscreen],
@@ -229,7 +372,7 @@ if submitted:
     )
 
     try:
-        models = load_models()
+        models, cutoffs = load_models()
         sunburn_probability = get_probability(models["sunburn_binary"], record)
         cancer_probability = get_probability(models["skin_cancer"], record)
         count_estimate = max(0.0, float(models["sunburn_count"].predict(record)[0]))
@@ -250,10 +393,10 @@ if submitted:
         result_col1, result_col2 = st.columns(2)
         with result_col1:
             st.metric("Estimated chance of reporting any sunburn", f"{sunburn_probability:.1%}")
-            st.caption("Binary Logistic Regression; classification threshold used in evaluation was 0.5.")
+            show_cutoff_status(sunburn_probability, cutoffs["sunburn_binary"])
         with result_col2:
             st.metric("Estimated chance of reported skin-cancer history", f"{cancer_probability:.1%}")
-            st.caption("Logistic Regression score only. It is not a diagnosis or a future-cancer risk.")
+            show_cutoff_status(cancer_probability, cutoffs["skin_cancer"])
 
         result_col3, result_col4 = st.columns(2)
         with result_col3:

@@ -19,6 +19,7 @@ try:
     from sklearn.impute import SimpleImputer
     from sklearn.linear_model import LogisticRegression
     from sklearn.metrics import (
+        auc,
         accuracy_score,
         average_precision_score,
         balanced_accuracy_score,
@@ -29,9 +30,12 @@ try:
         mean_squared_error,
         roc_auc_score,
         make_scorer,
+        precision_recall_curve,
+        roc_curve,
     )
     from sklearn.model_selection import (
         StratifiedKFold,
+        cross_val_predict,
         cross_validate,
         train_test_split,
     )
@@ -44,13 +48,18 @@ except ImportError as error:
     )
 
 PROJECT_DIR = Path(__file__).resolve().parent
-INPUT_CSV = PROJECT_DIR / "processed" / "nhanes_2009_2016_prepared.csv"
+INPUT_CSV = PROJECT_DIR / "processed" / "nhanes_2009_2016_with_age.csv"
 OUTPUT_DIR = PROJECT_DIR / "processed" / "model_results"
 SEED = 42
 TEST_SIZE = 0.20
 N_FOLDS = 5
+FOREST_SETTINGS = {
+    "skin_cancer": {"max_depth": 6, "min_samples_leaf": 15},
+    "sunburn_binary": {"max_depth": 10, "min_samples_leaf": 30},
+}
+CANCER_VALIDATION_SPECIFICITY = 0.90
 
-NUMERIC_PREDICTORS = ["DED120", "DED125"]
+NUMERIC_PREDICTORS = ["DED120", "DED125", "RIDAGEYR"]
 CATEGORICAL_PREDICTORS = ["DEQ034A", "DEQ034C", "DEQ034D"]
 STATUS_FLAGS = [
     "DED120_not_applicable",
@@ -90,7 +99,7 @@ class OrderedLogitRegressor(RegressorMixin, BaseEstimator):
         X_array = np.asarray(X, dtype=float)
         y_array = np.asarray(y, dtype=int)
         self.categories_ = np.sort(np.unique(y_array))
-        endog = pd.Categorical(y_array, categories=self.categories_, ordered=True)
+        endog = pd.Series(pd.Categorical(y_array, categories=self.categories_, ordered=True))
         # OrderedModel estimates its own category thresholds; do not add a constant.
         model = OrderedModel(endog, X_array, distr="logit")
         self.result_ = model.fit(method="bfgs", disp=False, maxiter=self.maxiter)
@@ -121,7 +130,7 @@ def make_preprocessor():
     )
     return ColumnTransformer(
         transformers=[
-            ("minutes", numeric_steps, NUMERIC_PREDICTORS),
+            ("numeric", numeric_steps, NUMERIC_PREDICTORS),
             ("responses", categorical_steps, CATEGORICAL_PREDICTORS),
         ],
         remainder="passthrough",
@@ -142,13 +151,19 @@ def quadratic_weighted_kappa(y_true, y_pred):
     return cohen_kappa_score(y_true, rounded, weights="quadratic")
 
 
-def format_coefficients(feature_names, params, pvalues):
+def format_coefficients(feature_names, params, pvalues, confidence_intervals):
     rows = []
-    for name, beta, p_value in zip(feature_names, params, pvalues):
-        rows.append((str(name), float(beta), float(p_value)))
+    for name, beta, p_value, interval in zip(
+        feature_names, params, pvalues, confidence_intervals
+    ):
+        rows.append(
+            (str(name), float(beta), float(p_value), float(interval[0]), float(interval[1]))
+        )
     return (
-        "; ".join(f"{name}: {beta:.4f}" for name, beta, _ in rows),
-        "; ".join(f"{name}: {p_value:.4g}" for name, _, p_value in rows),
+        "; ".join(f"{name}: {beta:.4f}" for name, beta, _, _, _ in rows),
+        "; ".join(f"{name}: {p_value:.4g}" for name, _, p_value, _, _ in rows),
+        "; ".join(f"{name}: {low:.4f}" for name, _, _, low, _ in rows),
+        "; ".join(f"{name}: {high:.4f}" for name, _, _, _, high in rows),
     )
 
 
@@ -165,7 +180,12 @@ def logistic_coefficient_row(outcome, model_name, pipeline, X_train, y_train):
             warnings.simplefilter("ignore")
             result = Logit(np.asarray(y_train, dtype=int), design).fit(disp=False)
         names = ["Intercept"] + [str(name) for name in feature_names]
-        beta, p_value = format_coefficients(names, result.params, result.pvalues)
+        beta, p_value, ci95_low, ci95_high = format_coefficients(
+            names,
+            result.params,
+            result.pvalues,
+            result.conf_int(alpha=0.05),
+        )
     except Exception as error:
         print(f"Could not calculate logistic coefficients for {outcome}: {error}")
         return None
@@ -174,8 +194,15 @@ def logistic_coefficient_row(outcome, model_name, pipeline, X_train, y_train):
         "model": model_name,
         "beta": beta,
         "p_value": p_value,
+        "ci95_low": ci95_low,
+        "ci95_high": ci95_high,
     }
 
+def auprc_score(y_true, y_probability):
+    precision, recall, _ = precision_recall_curve(
+        y_true, y_probability
+    )
+    return float(auc(recall, precision))
 
 def run_cv(model, X_train, y_train, outcome, seed_strata=None):
     splitter = StratifiedKFold(n_splits=N_FOLDS, shuffle=True, random_state=SEED)
@@ -186,6 +213,7 @@ def run_cv(model, X_train, y_train, outcome, seed_strata=None):
         scoring = {
             "roc_auc": "roc_auc",
             "average_precision": "average_precision",
+		"auprc": make_scorer(auprc_score, response_method="predict_proba"),
             "neg_brier": "neg_brier_score",
         }
     elif outcome == "skin_reaction_ordinal":
@@ -222,13 +250,43 @@ def run_cv(model, X_train, y_train, outcome, seed_strata=None):
     return result
 
 
+def make_binary_forest(outcome):
+    return RandomForestClassifier(
+        n_estimators=300, random_state=SEED, n_jobs=1, **FOREST_SETTINGS[outcome]
+    )
+
+
+def binary_train_test(task, outcome):
+    y = task[outcome].astype(int)
+    return train_test_split(
+        task[MODEL_INPUTS], y, task, test_size=TEST_SIZE,
+        random_state=SEED, stratify=y,
+    )
+
+
+def select_binary_cutoff(pipeline, outcome, X_train, y_train):
+    """Choose the cutoff using only out-of-fold training probabilities."""
+    folds = StratifiedKFold(n_splits=N_FOLDS, shuffle=True, random_state=SEED)
+    scores = cross_val_predict(
+        pipeline, X_train, y_train, cv=folds, method="predict_proba"
+    )[:, 1]
+    fpr, tpr, cutoffs = roc_curve(y_train, scores, drop_intermediate=False)
+    eligible = np.flatnonzero(np.isfinite(cutoffs))
+    if outcome == "skin_cancer":
+        eligible = eligible[1 - fpr[eligible] >= CANCER_VALIDATION_SPECIFICITY]
+        if not len(eligible):
+            return 1.0, "validation_specificity_at_least_90_percent"
+        best = eligible[np.argmax(tpr[eligible])]
+        rule = "validation_specificity_at_least_90_percent"
+    else:
+        best = eligible[np.argmax(tpr[eligible] - fpr[eligible])]
+        rule = "validation_max_balanced_accuracy"
+    return float(cutoffs[best]), rule
+
+
 def evaluate_binary(outcome, model_name, model, data, metric_rows, prediction_rows, coefficient_rows):
     task = data.dropna(subset=[outcome]).copy()
-    X = task[MODEL_INPUTS]
-    y = task[outcome].astype(int)
-    X_train, X_test, y_train, y_test, train_rows, test_rows = train_test_split(
-        X, y, task, test_size=TEST_SIZE, random_state=SEED, stratify=y
-    )
+    X_train, X_test, y_train, y_test, _, test_rows = binary_train_test(task, outcome)
     pipeline = make_pipeline(model)
     cv = run_cv(pipeline, X_train, y_train, outcome)
     pipeline.fit(X_train, y_train)
@@ -238,6 +296,7 @@ def evaluate_binary(outcome, model_name, model, data, metric_rows, prediction_ro
     if coefficient_row is not None:
         coefficient_rows.append(coefficient_row)
     probability = pipeline.predict_proba(X_test)[:, 1]
+    precision, recall, _ = precision_recall_curve(y_test, probability)
     predicted = (probability >= 0.5).astype(int)
     tn, fp, fn, tp = confusion_matrix(y_test, predicted, labels=[0, 1]).ravel()
 
@@ -251,6 +310,7 @@ def evaluate_binary(outcome, model_name, model, data, metric_rows, prediction_ro
         "test_roc_auc": float(roc_auc_score(y_test, probability)),
         "test_average_precision": float(average_precision_score(y_test, probability)),
         "test_brier_score": float(brier_score_loss(y_test, probability)),
+        "test_auprc": float(auc(recall, precision)),
         "test_accuracy_at_0_5": float(accuracy_score(y_test, predicted)),
         "test_balanced_accuracy_at_0_5": float(balanced_accuracy_score(y_test, predicted)),
         "test_sensitivity_at_0_5": float(tp / (tp + fn)) if (tp + fn) else np.nan,
@@ -258,6 +318,22 @@ def evaluate_binary(outcome, model_name, model, data, metric_rows, prediction_ro
         "test_tp": int(tp), "test_fp": int(fp), "test_tn": int(tn), "test_fn": int(fn),
         **cv,
     }
+    cutoff = 0.5
+    if model_name == "random_forest_classifier":
+        cutoff, rule = select_binary_cutoff(pipeline, outcome, X_train, y_train)
+        cutoff_predictions = (probability >= cutoff).astype(int)
+        tn_cut, fp_cut, fn_cut, tp_cut = confusion_matrix(
+            y_test, cutoff_predictions, labels=[0, 1]
+        ).ravel()
+        metrics.update({
+            "cutoff": cutoff, "cutoff_rule": rule,
+			"test_accuracy_at_cutoff": accuracy_score(y_test, cutoff_predictions),
+            "test_balanced_accuracy_at_cutoff": balanced_accuracy_score(y_test, cutoff_predictions),
+            "test_sensitivity_at_cutoff": tp_cut / (tp_cut + fn_cut),
+            "test_specificity_at_cutoff": tn_cut / (tn_cut + fp_cut),
+            "test_tp_at_cutoff": tp_cut, "test_fp_at_cutoff": fp_cut,
+            "test_tn_at_cutoff": tn_cut, "test_fn_at_cutoff": fn_cut,
+        })
     metric_rows.append(metrics)
     prediction_rows.append(
         pd.DataFrame(
@@ -268,6 +344,8 @@ def evaluate_binary(outcome, model_name, model, data, metric_rows, prediction_ro
                 "model": model_name,
                 "actual": y_test.to_numpy(),
                 "predicted_class_at_0_5": predicted,
+                "cutoff": cutoff,
+                "predicted_class_at_cutoff": (probability >= cutoff).astype(int),
                 "predicted_probability": probability,
             }
         )
@@ -298,18 +376,20 @@ def evaluate_regression(
         if model_name == "negative_binomial_nb2":
             names = ["Intercept"] + [str(name) for name in feature_names]
             count = len(names)
-            beta, p_value = format_coefficients(
+            beta, p_value, ci95_low, ci95_high = format_coefficients(
                 names,
                 np.asarray(model_result.params[:count]),
                 np.asarray(model_result.pvalues[:count]),
+                np.asarray(model_result.conf_int(alpha=0.05)[:count]),
             )
         else:
             names = [str(name) for name in feature_names]
             count = len(names)
-            beta, p_value = format_coefficients(
+            beta, p_value, ci95_low, ci95_high = format_coefficients(
                 names,
                 np.asarray(model_result.params[:count]),
                 np.asarray(model_result.pvalues[:count]),
+                np.asarray(model_result.conf_int(alpha=0.05)[:count]),
             )
 
         coefficient_rows.append({
@@ -317,6 +397,8 @@ def evaluate_regression(
             "model": model_name,
             "beta": beta,
             "p_value": p_value,
+            "ci95_low": ci95_low,
+            "ci95_high": ci95_high,
         })
     predicted = np.clip(pipeline.predict(X_test), 0, None)
 
@@ -360,7 +442,7 @@ def evaluate_regression(
 def main():
     if not INPUT_CSV.exists():
         raise SystemExit(
-            "Prepared data wasn't found. Run prepare_data.py first, then rerun this script."
+            "Age-enriched data is missing. See the data setup in README.md."
         )
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     data = pd.read_csv(INPUT_CSV)
@@ -370,19 +452,14 @@ def main():
 
     print("Training on prepared pooled NHANES data...")
     print("Preprocessing is fitted separately inside each training fold.")
-    print("The three special-response flags are included with the five planned inputs.")
+    print("Age and three special-response flags are included with the five original inputs.")
     print("Skin cancer positive includes MCQ230A-D codes 25, 32, or 33.")
 
-    binary_models = [
-        ("logistic_regression", LogisticRegression(max_iter=2000, random_state=SEED)),
-        (
-            "random_forest_classifier",
-            RandomForestClassifier(
-                n_estimators=300, min_samples_leaf=5, random_state=SEED, n_jobs=1
-            ),
-        ),
-    ]
     for outcome in ["sunburn_binary", "skin_cancer"]:
+        binary_models = [
+            ("logistic_regression", LogisticRegression(max_iter=2000, random_state=SEED)),
+            ("random_forest_classifier", make_binary_forest(outcome)),
+        ]
         for model_name, model in binary_models:
             evaluate_binary(
                 outcome, model_name, model, data,
@@ -430,7 +507,7 @@ def main():
     predictions = pd.concat(prediction_rows, ignore_index=True)
     coefficients = pd.DataFrame(
         coefficient_rows,
-        columns=["outcome", "model", "beta", "p_value"],
+        columns=["outcome", "model", "beta", "p_value", "ci95_low", "ci95_high"],
     )
     metrics_path = OUTPUT_DIR / "model_metrics.csv"
     predictions_path = OUTPUT_DIR / "test_predictions.csv"
@@ -443,7 +520,10 @@ def main():
     show_columns = [
         column for column in [
             "outcome", "model", "n_test", "test_roc_auc", "test_average_precision",
-            "test_brier_score", "test_mae", "test_rmse", "test_quadratic_weighted_kappa",
+            "cv_auprc_mean", "cv_auprc_std", 
+		"test_auprc", "test_brier_score", "cutoff",
+            "test_balanced_accuracy_at_0_5", "test_balanced_accuracy_at_cutoff",
+            "test_mae", "test_rmse", "test_quadratic_weighted_kappa",
         ] if column in metrics.columns
     ]
     print(metrics[show_columns].to_string(index=False))

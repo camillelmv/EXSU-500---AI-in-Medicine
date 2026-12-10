@@ -6,15 +6,15 @@ from pathlib import Path
 
 import pandas as pd
 
-from audit_data import clean_answers, load_and_join_cycles
+from audit_data import CYCLES, DATA_ROOT, clean_answers, load_and_join_cycles, read_xpt
 
 PROJECT_DIR = Path(__file__).resolve().parent
 OUTPUT_DIR = PROJECT_DIR / "processed"
-OUTPUT_CSV = OUTPUT_DIR / "nhanes_2009_2016_prepared.csv"
+OUTPUT_CSV = OUTPUT_DIR / "nhanes_2009_2016_with_age.csv"
 OUTPUT_SUMMARY = OUTPUT_DIR / "preparation_summary.txt"
 
-# These are the five predictors specified in the project report.
-PREDICTORS = ["DED120", "DED125", "DEQ034A", "DEQ034C", "DEQ034D"]
+# Original survey predictors plus age in years at screening.
+PREDICTORS = ["DED120", "DED125", "DEQ034A", "DEQ034C", "DEQ034D", "RIDAGEYR"]
 
 # These are the four outcomes, each analyzed as a separate prediction task.
 OUTCOMES = [
@@ -32,12 +32,29 @@ STATUS_COLUMNS = [
 ]
 
 
+def merge_demographics(data):
+    """Attach CDC screening age using the survey cycle and respondent ID."""
+    frames = []
+    for cycle, suffix in CYCLES:
+        path = DATA_ROOT / cycle / f"DEMO_{suffix}.xpt"
+        if not path.is_file():
+            raise SystemExit(f"Missing demographics file: {path}. See README.md.")
+        demographics = read_xpt(path)[["SEQN", "RIDAGEYR"]]
+        frames.append(demographics.assign(cycle=cycle))
+
+    ages = pd.concat(frames, ignore_index=True)
+    merged = data.merge(ages, on=["cycle", "SEQN"], how="left", validate="one_to_one")
+    if merged["RIDAGEYR"].isna().any():
+        raise SystemExit("Some prepared rows do not have a matching NHANES age.")
+    return merged
+
+
 def main():
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
     print("Loading and matching the four NHANES cycles...")
     pooled = load_and_join_cycles()
-    data = clean_answers(pooled)
+    data = merge_demographics(clean_answers(pooled))
 
     # Retain only the ID, cycle, predictors, review flags, and cleaned outcomes.
     columns_to_save = [
@@ -60,7 +77,7 @@ def main():
     report("=" * 38)
     report(f"Participant-cycle rows saved: {len(prepared):,}")
     report(f"Unique cycle-tagged participant IDs: {prepared['participant_id'].nunique():,}")
-    report("\nFive planned predictors:")
+    report("\nSurvey predictors and screening age:")
     report(", ".join(PREDICTORS))
     report("\nSkin cancer outcome definition:")
     report(
@@ -71,7 +88,7 @@ def main():
         "Negative when MCQ220=No, or cancer is reported and all recorded cancer "
         "types are known non-skin types; otherwise uncertain/missing."
     )
-    report("\nStatus flags kept for review (not part of the five planned predictors):")
+    report("\nStatus flags kept for review (handled separately from the survey predictors):")
     report(", ".join(STATUS_COLUMNS))
 
     report("\nMissing predictor values:")
@@ -85,7 +102,7 @@ def main():
         outcome_known = prepared[outcome].notna()
         complete_predictors = prepared.loc[outcome_known, PREDICTORS].notna().all(axis=1)
         report(f"\n{outcome}: {int(outcome_known.sum()):,} known outcomes")
-        report(f"  Rows also complete on all five predictors: {int(complete_predictors.sum()):,}")
+        report(f"  Rows also complete on all six predictors: {int(complete_predictors.sum()):,}")
         report(prepared[outcome].value_counts(dropna=False).to_string())
 
     report("\nImportant: no train/test split, imputation, or model fitting was done.")

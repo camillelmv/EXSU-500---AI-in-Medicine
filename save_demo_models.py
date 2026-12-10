@@ -1,64 +1,66 @@
-"""Fit the selected final demonstration models and save their full pipelines.
+"""Build the four pipelines used by the educational Streamlit demo."""
 
-Evaluation metrics should be reported from train_models.py and
-compare_baselines.py. This separate script refits selected models on all rows
-with known outcomes for the educational demo only.
-"""
 from pathlib import Path
 
 import joblib
 import pandas as pd
-from sklearn.linear_model import LogisticRegression
 
 from train_models import (
+    INPUT_CSV,
     MODEL_INPUTS,
     NegativeBinomialRegressor,
     OrderedLogitRegressor,
-    SEED,
+    binary_train_test,
+    make_binary_forest,
     make_pipeline,
+    select_binary_cutoff,
 )
 
-
-PROJECT_DIR = Path(__file__).resolve().parent
-INPUT_CSV = PROJECT_DIR / "processed" / "nhanes_2009_2016_prepared.csv"
-MODEL_DIR = PROJECT_DIR / "demo_models"
+MODEL_DIR = Path(__file__).resolve().parent / "demo_models"
 
 
 def main():
-    if not INPUT_CSV.exists():
-        raise SystemExit("Prepared data is missing. Run prepare_data.py first.")
+    if not INPUT_CSV.is_file():
+        raise SystemExit("Age-enriched data is missing. See the data setup in README.md.")
 
     data = pd.read_csv(INPUT_CSV)
     MODEL_DIR.mkdir(parents=True, exist_ok=True)
-
     models = {
-        "sunburn_binary": LogisticRegression(max_iter=2000, random_state=SEED),
-        "skin_cancer": LogisticRegression(max_iter=2000, random_state=SEED),
-        "sunburn_count": NegativeBinomialRegressor(maxiter=300),
-        "skin_reaction_ordinal": OrderedLogitRegressor(maxiter=500),
+        "sunburn_binary": make_binary_forest("sunburn_binary"),
+        "skin_cancer": make_binary_forest("skin_cancer"),
+        "sunburn_count": NegativeBinomialRegressor(),
+        "skin_reaction_ordinal": OrderedLogitRegressor(),
     }
-
     manifest = []
     for outcome, estimator in models.items():
-        task = data.dropna(subset=[outcome]).copy()
+        task = data.dropna(subset=[outcome])
         pipeline = make_pipeline(estimator)
-        pipeline.fit(task[MODEL_INPUTS], task[outcome])
+        cutoff = None
+        cutoff_rule = None
+        if outcome in ("sunburn_binary", "skin_cancer"):
+            X_fit, _, y_fit, _, _, _ = binary_train_test(task, outcome)
+            cutoff, cutoff_rule = select_binary_cutoff(pipeline, outcome, X_fit, y_fit)
+        else:
+            X_fit, y_fit = task[MODEL_INPUTS], task[outcome]
+
+        pipeline.fit(X_fit, y_fit)
+        if isinstance(estimator, (NegativeBinomialRegressor, OrderedLogitRegressor)):
+            # Inference uses new inputs. Omit fitted response and design arrays.
+            estimator.result_.remove_data()
+
         model_path = MODEL_DIR / f"{outcome}.joblib"
         joblib.dump(pipeline, model_path, compress=3)
-        manifest.append(
-            {
-                "outcome": outcome,
-                "model": type(estimator).__name__,
-                "rows_fit_after_evaluation": len(task),
-                "file": model_path.name,
-            }
-        )
-        print(f"Saved {outcome} demonstration model ({len(task):,} rows): {model_path}")
+        manifest.append({
+            "outcome": outcome,
+            "model": type(estimator).__name__,
+            "rows_fit": len(y_fit),
+            "cutoff": cutoff,
+            "cutoff_rule": cutoff_rule,
+            "file": model_path.name,
+        })
+        print(f"Saved {outcome} demonstration model ({len(y_fit):,} rows): {model_path}")
 
-    manifest_path = MODEL_DIR / "model_manifest.csv"
-    pd.DataFrame(manifest).to_csv(manifest_path, index=False)
-    print(f"\nSaved model manifest: {manifest_path}")
-    print("These full-data fits are for the educational demo, not new evaluation scores.")
+    pd.DataFrame(manifest).to_csv(MODEL_DIR / "model_manifest.csv", index=False)
 
 
 if __name__ == "__main__":
